@@ -1,3 +1,11 @@
+import { Buffer } from "buffer";
+
+// Mobile Obsidian (WebView) has no global Buffer; isomorphic-git references it
+// at runtime, so provide the bundled polyfill before anything else runs.
+if (typeof (globalThis as { Buffer?: unknown }).Buffer === "undefined") {
+  (globalThis as { Buffer?: unknown }).Buffer = Buffer;
+}
+
 import { Plugin, Notice, TFile, TAbstractFile } from "obsidian";
 import { PluginSettings, DEFAULT_SETTINGS, SyncStatus, ConflictFile } from "./types";
 import { MultiSyncSettingsTab } from "./ui/settings-tab";
