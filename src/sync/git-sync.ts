@@ -1,4 +1,5 @@
 import * as git from "isomorphic-git";
+import { Errors } from "isomorphic-git";
 import { requestUrl, DataAdapter } from "obsidian";
 import { createFsAdapter } from "./fs-adapter";
 import {
@@ -57,6 +58,12 @@ export class GitSync {
   private token: string;
   private username: string;
   private remoteUrl: string;
+  /** Set while a conflicted merge is waiting for the user's per-file resolutions */
+  private pendingMerge: {
+    theirs: string;
+    expected: number;
+    resolutions: Map<string, string>;
+  } | null = null;
 
   constructor(
     adapter: DataAdapter,
@@ -126,20 +133,19 @@ export class GitSync {
   }
 
   /**
-   * Fetch from origin. Returns the FETCH_HEAD oid when remote has commits,
-   * or null when the remote is empty or unreachable.
+   * Fetch from origin. Returns the fetched head oid, or null when the remote
+   * is empty. Network/auth errors PROPAGATE — swallowing them here used to
+   * skip the merge step and turn every divergence into a confusing push
+   * reject. (Also: resolving the "FETCH_HEAD" ref is unreliable in
+   * isomorphic-git; `git.fetch` returns the oid directly.)
    */
-  private async safeFetch(): Promise<string | null> {
-    try {
-      await git.fetch({
-        ...this.netOpts(),
-        ref: DEFAULT_BRANCH,
-        singleBranch: true,
-      });
-      return await git.resolveRef({ fs: this.fs, dir: this.dir, ref: "FETCH_HEAD" });
-    } catch {
-      return null;
-    }
+  private async fetchRemoteHead(): Promise<string | null> {
+    const result = await git.fetch({
+      ...this.netOpts(),
+      ref: DEFAULT_BRANCH,
+      singleBranch: true,
+    });
+    return result.fetchHead;
   }
 
   /**
@@ -147,10 +153,11 @@ export class GitSync {
    * Returns true if the clone produced a usable local branch (non-empty remote).
    */
   async clone(): Promise<boolean> {
+    // Full history, NOT depth: 1 — merges need the merge base, and a shallow
+    // clone can never merge once devices diverge.
     await git.clone({
       ...this.netOpts(),
       singleBranch: true,
-      depth: 1,
     });
     return this.hasLocalBranch();
   }
@@ -223,9 +230,7 @@ export class GitSync {
    *   5. Detect conflicts
    *   6. Push  (skipped if conflicts or no local branch yet)
    */
-  async sync(changedFiles: string[]): Promise<SyncResult> {
-    const conflicts: ConflictFile[] = [];
-
+  async sync(changedFiles: string[], retried = false): Promise<SyncResult> {
     try {
       // ── 1. Stage ─────────────────────────────────────────────────────────────
       for (const file of changedFiles) {
@@ -259,9 +264,12 @@ export class GitSync {
       }
 
       // ── 3. Fetch ─────────────────────────────────────────────────────────────
-      const fetchHead = await this.safeFetch();
+      const fetchHead = await this.fetchRemoteHead();
 
       // ── 4. Merge ─────────────────────────────────────────────────────────────
+      // isomorphic-git signals content conflicts by THROWING MergeConflictError
+      // (it never leaves stage-2 index entries like CLI git), so conflicts are
+      // collected from the exception, not from statusMatrix.
       if (fetchHead && (await this.hasLocalBranch())) {
         const localHead = await git.resolveRef({
           fs: this.fs,
@@ -270,53 +278,89 @@ export class GitSync {
         });
 
         if (fetchHead !== localHead) {
-          await git.merge({
-            fs: this.fs,
-            dir: this.dir,
-            ours: DEFAULT_BRANCH,
-            theirs: fetchHead,
-            author: { name: GIT_AUTHOR_NAME, email: GIT_AUTHOR_EMAIL },
-            message: "sync: merge remote changes",
-            fastForwardOnly: false,
-          });
-        }
-      }
-
-      // ── 5. Detect conflicts ──────────────────────────────────────────────────
-      if (await this.hasLocalBranch()) {
-        const statusAfter = await git.statusMatrix({ fs: this.fs, dir: this.dir });
-        for (const [filepath, head, workdir, stage] of statusAfter) {
-          if (stage === 2 || (head === 0 && workdir === 2 && stage === 0)) {
-            const ours   = await this.readFileContent(filepath);
-            const theirs = await this.readRemoteFileContent(filepath);
-            conflicts.push({ path: filepath, ours, theirs });
+          try {
+            await git.merge({
+              fs: this.fs,
+              dir: this.dir,
+              ours: DEFAULT_BRANCH,
+              theirs: fetchHead,
+              author: { name: GIT_AUTHOR_NAME, email: GIT_AUTHOR_EMAIL },
+              message: "sync: merge remote changes",
+              fastForwardOnly: false,
+            });
+          } catch (e) {
+            if (!(e instanceof Errors.MergeConflictError)) throw e;
+            const filepaths: string[] = e.data.filepaths;
+            this.pendingMerge = {
+              theirs: fetchHead,
+              expected: filepaths.length,
+              resolutions: new Map(),
+            };
+            const conflicts: ConflictFile[] = [];
+            for (const filepath of filepaths) {
+              conflicts.push({
+                path: filepath,
+                ours: await this.readFileContent(filepath),
+                theirs: await this.readBlobAt(fetchHead, filepath),
+              });
+            }
+            return { success: false, conflictFiles: conflicts };
           }
         }
       }
 
-      // ── 6. Push ──────────────────────────────────────────────────────────────
-      if (conflicts.length === 0 && (await this.hasLocalBranch())) {
-        await git.push({
-          ...this.netOpts(),
-          ref: DEFAULT_BRANCH,
-        });
+      // ── 5. Push ──────────────────────────────────────────────────────────────
+      if (await this.hasLocalBranch()) {
+        try {
+          await git.push({
+            ...this.netOpts(),
+            ref: DEFAULT_BRANCH,
+          });
+        } catch (e) {
+          // Remote moved between our fetch and push — sync once more to
+          // merge the new commits, then push again.
+          if (e instanceof Errors.PushRejectedError && !retried) {
+            return this.sync([], true);
+          }
+          throw e;
+        }
       }
 
-      return { success: conflicts.length === 0, conflictFiles: conflicts };
+      return { success: true, conflictFiles: [] };
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error);
       return { success: false, conflictFiles: [], error: msg };
     }
   }
 
-  /** Resolve a conflict by writing resolved content, committing, and pushing */
+  /**
+   * Record the user's resolution for one conflicted file. Once every file
+   * from the pending merge is resolved, redo the merge with a driver that
+   * substitutes the chosen contents — this produces a real merge commit and
+   * keeps the remote's non-conflicting changes — then push.
+   */
   async resolveConflict(filepath: string, resolvedContent: string): Promise<void> {
-    const fullPath = `${this.dir}/${filepath}`;
-    await this.fs.promises.writeFile(fullPath, resolvedContent);
-    await git.add({ fs: this.fs, dir: this.dir, filepath });
-    await git.commit({
-      ...this.gitOpts(),
-      message: `sync: resolve conflict in ${filepath}`,
+    if (!this.pendingMerge) return;
+    this.pendingMerge.resolutions.set(filepath, resolvedContent);
+    if (this.pendingMerge.resolutions.size < this.pendingMerge.expected) return;
+
+    const { theirs, resolutions } = this.pendingMerge;
+    this.pendingMerge = null;
+
+    await git.merge({
+      fs: this.fs,
+      dir: this.dir,
+      ours: DEFAULT_BRANCH,
+      theirs,
+      author: { name: GIT_AUTHOR_NAME, email: GIT_AUTHOR_EMAIL },
+      message: "sync: merge remote changes (conflicts resolved)",
+      fastForwardOnly: false,
+      mergeDriver: ({ path, contents }) => {
+        // contents = [base, ours, theirs]; fall back to theirs for any file
+        // the modal did not cover (should not happen).
+        const mergedText = resolutions.get(path) ?? contents[2];
+        return { cleanMerge: true, mergedText };
+      },
     });
     await git.push({
       ...this.netOpts(),
@@ -331,7 +375,7 @@ export class GitSync {
   async pull(): Promise<void> {
     if (!(await this.hasLocalBranch())) return;
 
-    const fetchHead = await this.safeFetch();
+    const fetchHead = await this.fetchRemoteHead();
     if (!fetchHead) return;
 
     const localHead = await git.resolveRef({
@@ -365,17 +409,13 @@ export class GitSync {
     }
   }
 
-  private async readRemoteFileContent(filepath: string): Promise<string> {
+  /** Read a file's content at a specific commit (empty string if absent) */
+  private async readBlobAt(oid: string, filepath: string): Promise<string> {
     try {
-      const remoteCommit = await git.resolveRef({
-        fs: this.fs,
-        dir: this.dir,
-        ref: `refs/remotes/origin/${DEFAULT_BRANCH}`,
-      });
       const { blob } = await git.readBlob({
         fs: this.fs,
         dir: this.dir,
-        oid: remoteCommit,
+        oid,
         filepath,
       });
       return new TextDecoder().decode(blob);
