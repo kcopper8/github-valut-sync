@@ -1,5 +1,14 @@
 # Git Sync
 
+> [!WARNING]
+> **Temporary fork.** This fork exists only to ship a fix for the mobile load failure
+> ([upstream issue #2](https://github.com/livan116/github-valut-sync/issues/2) — the plugin
+> fails to enable on iOS/Android because the `buffer` polyfill is not bundled).
+> See the [1.0.2 release](../../releases) for a fixed build, installable via
+> [BRAT](https://github.com/TfTHacker/obsidian42-brat).
+> **This repository will be deleted once the fix lands upstream.** All credit goes to
+> [livan116](https://github.com/livan116), the original author.
+
 > Sync your Obsidian vault across every device using your own **free private GitHub repo**.  
 > No subscription. No cloud fees. Works on desktop (Windows / macOS / Linux) and mobile (iOS / Android).
 
