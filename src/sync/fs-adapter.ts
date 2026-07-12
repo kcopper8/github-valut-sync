@@ -1,4 +1,5 @@
 import { DataAdapter } from "obsidian";
+import { Buffer } from "buffer";
 
 type Stats = {
   type: "file" | "dir";

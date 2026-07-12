@@ -22,8 +22,11 @@ esbuild.build({
     "@lezer/common",
     "@lezer/highlight",
     "@lezer/lr",
-    ...builtinModules,
+    // "buffer" is intentionally not external: mobile Obsidian has no Node
+    // builtins, so it must be bundled from the `buffer` polyfill package.
+    ...builtinModules.filter((m) => m !== "buffer"),
   ],
+  alias: { buffer: "buffer/" },
   format: "cjs",
   target: "es2018",
   logLevel: "info",
