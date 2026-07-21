@@ -133,6 +133,25 @@ export class GitSync {
   }
 
   /**
+   * Write the current branch tree to the working directory.
+   *
+   * isomorphic-git's `merge` only advances the branch ref and updates the
+   * index — for a fast-forward it does NOT touch the working directory at
+   * all. Without this checkout the note files on disk stay frozen at their
+   * pre-merge state even though HEAD has moved on, so edits fetched from
+   * another device never actually appear here. `force` is safe because every
+   * caller commits local edits BEFORE merging, leaving the working tree clean.
+   */
+  private async checkoutWorkdir(): Promise<void> {
+    await git.checkout({
+      fs: this.fs,
+      dir: this.dir,
+      ref: DEFAULT_BRANCH,
+      force: true,
+    });
+  }
+
+  /**
    * Fetch from origin. Returns the fetched head oid, or null when the remote
    * is empty. Network/auth errors PROPAGATE — swallowing them here used to
    * skip the merge step and turn every divergence into a confusing push
@@ -306,6 +325,10 @@ export class GitSync {
             }
             return { success: false, conflictFiles: conflicts };
           }
+
+          // Merge succeeded — flush the merged tree to disk so the fetched
+          // changes are actually visible in the vault (merge alone does not).
+          await this.checkoutWorkdir();
         }
       }
 
@@ -362,6 +385,8 @@ export class GitSync {
         return { cleanMerge: true, mergedText };
       },
     });
+    // Flush the resolved merge tree to disk before pushing.
+    await this.checkoutWorkdir();
     await git.push({
       ...this.netOpts(),
       ref: DEFAULT_BRANCH,
@@ -394,6 +419,8 @@ export class GitSync {
         message: "sync: merge remote changes",
         fastForwardOnly: false,
       });
+      // Write the merged tree to disk — merge alone leaves the vault stale.
+      await this.checkoutWorkdir();
     }
   }
 
