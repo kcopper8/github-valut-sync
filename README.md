@@ -1,13 +1,35 @@
 # Git Sync
 
 > [!WARNING]
-> **Temporary fork.** This fork exists only to ship a fix for the mobile load failure
-> ([upstream issue #2](https://github.com/livan116/github-valut-sync/issues/2) — the plugin
-> fails to enable on iOS/Android because the `buffer` polyfill is not bundled).
-> See the [1.0.2 release](../../releases) for a fixed build, installable via
-> [BRAT](https://github.com/TfTHacker/obsidian42-brat).
-> **This repository will be deleted once the fix lands upstream.** All credit goes to
-> [livan116](https://github.com/livan116), the original author.
+> **Temporary fork — not the plugin to install if you found this by accident.**
+> This fork exists only to carry two fixes upstream hasn't merged yet:
+> mobile fails to load (upstream #2, a missing `buffer` polyfill) and, once
+> that's patched, the sync engine itself deadlocks the moment two devices
+> diverge (a shallow clone with no merge base, swallowed fetch errors, and
+> a conflict-resolution dialog that isomorphic-git can never actually
+> trigger). See 1.0.4 for both fixes, installable via BRAT.
+>
+> **Known limitations of this fork:**
+> - Tested on exactly one setup (PC ↔ iPhone, single vault, light usage)
+>   for a few days. Not vetted for larger vaults, more devices, or heavy
+>   concurrent editing.
+> - No guarantee the fixes still apply cleanly once upstream resolves #2
+>   on its own terms — upstream's fix may take a different shape than
+>   this one.
+> - **Every device must run 1.0.4** (via BRAT — the community-plugin
+>   version is still the broken 1.0.1). Mixing versions across devices
+>   reintroduces the bugs this fork patches.
+> - **Any device that was connected before 1.0.4** needs its vault
+>   deleted and recreated (same name) after updating, then reconnected —
+>   its local `.git` is a shallow clone from the old code and cannot
+>   merge no matter what version runs on top of it. The one device that
+>   did the very first push (usually your main/desktop vault) is the
+>   exception: it already has full history and just needs the update,
+>   no recreation.
+> - Back up anything unsynced before recreating a vault — that wipes the
+>   local copy and re-clones from GitHub.
+>
+> **This repository will be deleted once equivalent fixes land upstream.**
 
 > Sync your Obsidian vault across every device using your own **free private GitHub repo**.  
 > No subscription. No cloud fees. Works on desktop (Windows / macOS / Linux) and mobile (iOS / Android).
